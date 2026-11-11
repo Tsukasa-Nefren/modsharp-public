@@ -36,6 +36,8 @@
 #include "cstrike/schema.h"
 #include "cstrike/type/CEconItemView.h"
 #include "cstrike/type/CEntityClass.h"
+#include "cstrike/type/CEntityKeyValues.h"
+#include "cstrike/type/CEntityPrecacheContext.h"
 #include "cstrike/type/CNetworkGameServer.h"
 #include "cstrike/type/CServerSideClient.h"
 #include "cstrike/type/CUtlString.h"
@@ -46,6 +48,7 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <unordered_map>
 
 #define FIX_PLAYER_EQUIP_MANUALLY
@@ -326,7 +329,12 @@ BeginMemberHookScope(CCSPlayer_ItemServices)
 
 #ifdef FIX_PLAYER_EQUIP_MANUALLY
 
-static int32_t s_nPlayerEquipWeaponsOffset = 0;
+using PlayerEquipPrecache_t = void (*)(CGamePlayerEquip*, const CEntityPrecacheContext*);
+
+static constexpr auto s_pszPlayerEquipBaseClass = "CRulePointEntity";
+
+static int32_t               s_nPlayerEquipWeaponsOffset = 0;
+static PlayerEquipPrecache_t s_pPlayerEquipBasePrecache  = nullptr;
 
 static void EquipPlayerItem(CCSPlayerPawn* pPlayer, CGamePlayerEquip* pEntity);
 static void TriggerForPlayer(CGamePlayerEquip* pEntity, CCSPlayerPawn* pPlayer, const char* pszWeapon);
@@ -341,7 +349,7 @@ static int32_t ResolvePlayerEquipWeaponsOffset()
     const auto pszBase   = pBase ? pBase->GetName() : "";
     const auto nBaseSize = pBase ? pBase->GetSize() : 0;
 
-    if (strcmp(pszBase, "CRulePointEntity") != 0
+    if (strcmp(pszBase, s_pszPlayerEquipBaseClass) != 0
         || pClass->GetFieldsSize() != 0
         || pClass->GetSize() - nBaseSize != static_cast<int32_t>(sizeof(CUtlVector<CUtlString>)))
     {
@@ -350,6 +358,35 @@ static int32_t ResolvePlayerEquipWeaponsOffset()
     }
 
     return nBaseSize;
+}
+
+static PlayerEquipPrecache_t ResolvePlayerEquipBasePrecache()
+{
+    const auto index  = g_pGameData->GetVFunctionIndex("CBaseEntity::Precache");
+    const auto vfuncs = modules::server->GetVFunctionsFromVTable(s_pszPlayerEquipBaseClass);
+
+    if (index < 0 || index >= static_cast<int32_t>(vfuncs.size()))
+    {
+        FatalError("ResolvePlayerEquipBasePrecache: %s has %d vfuncs, need #%d",
+                   s_pszPlayerEquipBaseClass, static_cast<int32_t>(vfuncs.size()), index);
+    }
+
+    return reinterpret_cast<PlayerEquipPrecache_t>(vfuncs[index]);
+}
+
+static bool HasGearEquipment(const CEntityKeyValues* pKeyValues)
+{
+    char key[16];
+
+    for (auto i = 0; i < CGamePlayerEquip::MAX_EQUIPMENT; i++)
+    {
+        snprintf(key, sizeof(key), "weapon%d", i);
+
+        if (strncasecmp(pKeyValues->GetString(key), "item_", 5) == 0)
+            return true;
+    }
+
+    return false;
 }
 
 static CGamePlayerEquip* ResolvePulsePlayerEquip(const void* pEntityArgument)
@@ -405,6 +442,18 @@ static CCSPlayerPawn* ResolvePulsePlayer(const void* pContext)
 
 BeginMemberHookScope(CGamePlayerEquip)
 {
+    // Since the 2026-10-22 update a gear name (item_kevlar, item_assaultsuit, ...) resolves to a weapon subclass
+    // of the abstract weapon_cs_base class, and CGamePlayerEquip::Precache crashes constructing it.
+    // That override only precaches the weapon%d subclasses, which CCSInventoryManager already does for every
+    // instantiable one on each map, so an equip that lists gear runs its base class Precache instead.
+    DeclareVirtualHook(Precache, void, (CGamePlayerEquip * pEntity, const CEntityPrecacheContext* pContext))
+    {
+        if (HasGearEquipment(pContext->m_pKeyValues))
+            return s_pPlayerEquipBasePrecache(pEntity, pContext);
+
+        Precache(pEntity, pContext);
+    }
+
     DeclareVirtualHook(Use, void, (CGamePlayerEquip * pEntity, int64_t* params))
     {
 #    ifdef HOOK_EXTERN_GIVENAMEDITEM_ASSERT
@@ -759,10 +808,12 @@ void InstallGiveNamedItemHooks()
 #ifdef FIX_PLAYER_EQUIP_MANUALLY
 
     s_nPlayerEquipWeaponsOffset = ResolvePlayerEquipWeaponsOffset();
+    s_pPlayerEquipBasePrecache  = ResolvePlayerEquipBasePrecache();
 
     HOOK(CGamePlayerEquip, PulseTriggerForAllPlayers, {.address = g_pGameData->GetAddress<void*>("CGamePlayerEquip::TriggerForAllPlayers")});
     HOOK(CGamePlayerEquip, PulseTriggerForActivatedPlayer);
 
+    VHOOK(CGamePlayerEquip, Precache, server, {.gamedata = "CBaseEntity::Precache"});
     VHOOK(CGamePlayerEquip, Use, server, {.gamedata = "CBaseEntity::Use"});
     VHOOK(CGamePlayerEquip, Touch, server, {.gamedata = "CBaseEntity::Touch"});
 #endif

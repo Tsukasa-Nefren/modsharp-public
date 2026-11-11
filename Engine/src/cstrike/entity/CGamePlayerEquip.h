@@ -30,6 +30,8 @@ public:
     static constexpr int32_t SF_PLAYEREQUIP_USEONLY       = 0x0001;
     static constexpr int32_t SF_PLAYEREQUIP_STRIPFIRST    = 0x0002;
     static constexpr int32_t SF_PLAYEREQUIP_ONLYSTRIPSAME = 0x0004; // NOTE 这个Flags是爆改FGD拿的, 实现逻辑参考CSGO
+
+    static constexpr int32_t MAX_EQUIPMENT = 32;
 };
 
 #endif
